@@ -59,10 +59,37 @@ class ReportOut(BaseModel):
 state: dict = {}
 
 
+async def _connect_admin():
+    conn = await psycopg.AsyncConnection.connect(DATABASE_URL, autocommit=True)
+    # Only the pool's report statements are prepared.
+    conn.prepare_threshold = None
+    return conn
+
+
+async def _admin_conn():
+    """Return a live admin connection, re-opening it after a database outage.
+
+    The admin link is outside the two-connection pool (it only runs DDL and
+    caliber publishes), but it can be severed by the same database restart
+    that the pool recovers from; reconnect here keeps those endpoints working
+    too.
+    """
+    admin = state.get("admin")
+    if admin is not None and not admin.closed:
+        return admin
+    if admin is not None:
+        try:
+            await admin.close()
+        except Exception:
+            pass
+    admin = await _connect_admin()
+    state["admin"] = admin
+    return admin
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    admin = await psycopg.AsyncConnection.connect(DATABASE_URL, autocommit=True)
-    admin.prepare_threshold = None  # only the pool's report statements are prepared
+    admin = await _connect_admin()
     await init_db(admin)
     pool = TwoConnectionPool(DATABASE_URL, size=2)
     state["admin"] = admin
@@ -72,7 +99,8 @@ async def lifespan(app: FastAPI):
     logger.info("startup complete, current caliber: %s", state["caliber"])
     yield
     await pool.close()
-    await admin.close()
+    if not admin.closed:
+        await admin.close()
 
 
 app = FastAPI(
@@ -112,8 +140,8 @@ async def publish_caliber(body: PublishIn):
     or running) queries are unaffected because they hold a caliber snapshot.
     """
     lock = state["caliber_lock"]
-    admin = state["admin"]
     async with lock:
+        admin = await _admin_conn()
         current: Caliber = state["caliber"]
         if body.metric and body.metric != current.metric:
             metric, label = body.metric, body.label or (
@@ -144,7 +172,8 @@ async def daily_report(
     # 受理即认定口径：在排队等连接之前抓取口径快照。
     caliber: Caliber = state["caliber"]
     admitted_version = caliber.version
-    queued = pool.checked_out >= pool.size and pool.idle_count == 0
+    # 两个槽位都被占用（借出中或后台补连中）时，本次请求必然排队。
+    queued = pool.will_queue
     logger.info(
         "admit query site=%s caliber=v%s queued=%s (checked_out=%s)",
         site_code,
@@ -187,7 +216,7 @@ async def daily_report(
 
 @app.get("/waybills")
 async def list_waybills():
-    admin = state["admin"]
+    admin = await _admin_conn()
     cur = await admin.execute(
         "SELECT waybill_no, site_code, weight_kg FROM waybills ORDER BY id"
     )
@@ -203,5 +232,19 @@ async def pool_status():
 
     Server-side statement names come straight from pg_prepared_statements,
     proving each physical connection holds at most one prepared statement.
+    ``slots`` shows per-slot state, including ``reconnecting`` while a broken
+    connection is being replaced in the background.
     """
     return await state["pool"].astatus()
+
+
+@app.post("/debug/pool/inject-open-failure")
+async def inject_open_failure(
+    conn_no: int = Query(..., ge=1, le=2, description="连接号 1 或 2（逻辑槽位）"),
+    count: int = Query(1, ge=0, le=100, description="接下来多少次（补）连接尝试强制失败；0 表示清除"),
+):
+    """Test/debug hook: force the next ``count`` (re)connect attempts of one
+    logical slot to fail, emulating a database that temporarily refuses new
+    connections. The slot keeps its conn_no and recovers automatically once
+    the armed failures are exhausted."""
+    return await state["pool"].inject_open_failures(conn_no, count)
